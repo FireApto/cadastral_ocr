@@ -4,6 +4,7 @@ Stage 2 (Vertical Column Splitting & Ink-Projection Row Segmentation).
 from __future__ import annotations
 
 import os
+import re
 import sys
 from dataclasses import dataclass, field
 from typing import Callable, List, Optional, Tuple
@@ -39,7 +40,13 @@ __all__ = [
     "dewarp_grid_mesh",
     "extract_table_cells",
     "cells_to_beacon_rows",
+    "clean_cadastral_coord_text",
+    "clean_cadastral_station_text",
+    "get_available_ocr_engine",
+    "extract_block_to_beacons",
 ]
+
+HEADER_NOISE_WORDS = ("station", "northing", "easting", "class", "beacon", "line", "bearing", "distance")
 
 
 @dataclass
@@ -71,7 +78,7 @@ def detect_table_blocks(sheet_bgr: np.ndarray, pad_px: int = 8) -> Tuple[np.ndar
     candidates: List[Tuple[int, int, int, int]] = []
     for cnt in contours:
         x, y, w, h = cv2.boundingRect(cnt)
-        if (w > 0.85 * sheet_w and h > 0.85 * sheet_h) or w < 0.06 * sheet_w or h < 0.035 * sheet_h:
+        if (w > 0.45 * sheet_w and h > 0.45 * sheet_h) or w < 0.06 * sheet_w or h < 0.035 * sheet_h:
             continue
         v_cov = float(np.mean(np.max(v_lines[y : y + h, x : x + w], axis=0) > 0))
         h_cov = float(np.mean(np.max(h_lines[y : y + h, x : x + w], axis=1) > 0))
@@ -143,13 +150,14 @@ def rectify_table_block(block_bgr: np.ndarray, num_strips: int = 12) -> np.ndarr
 
 
 def detect_vertical_columns(rectified_bgr: np.ndarray) -> Tuple[int, List[int], List[Tuple[int, int]]]:
-    """Locate header horizontal line, vertical column edges, and metre|cm sub-column pairs."""
+    """Locate header bottom line, vertical column edges, and metre|cm sub-column pairs."""
     gray = cv2.cvtColor(rectified_bgr, cv2.COLOR_BGR2GRAY)
     h, w = gray.shape
     h_lines, v_lines = extract_ruling_lines(gray, horiz_div=6, vert_div=8)
 
-    h_peaks = find_1d_peaks(np.sum(h_lines > 0, axis=1).astype(np.float32), max(10, h // 45), 0.45)
-    header_y = next((py for py in h_peaks if 0.015 * h <= py <= 0.25 * h), 0)
+    h_peaks = find_1d_peaks(np.sum(h_lines > 0, axis=1).astype(np.float32), max(10, h // 60), 0.40)
+    hdr_candidates = [py for py in h_peaks if 0.02 * h <= py <= 0.14 * h]
+    header_y = max(hdr_candidates) if hdr_candidates else (h_peaks[0] if h_peaks and h_peaks[0] < 0.14 * h else 0)
 
     v_proj = np.sum(v_lines[header_y:, :] > 0, axis=0).astype(np.float32)
     col_edges = find_1d_peaks(v_proj, max(8, w // 55), 0.22)
@@ -391,6 +399,172 @@ def cells_to_beacon_rows(table_rows: List[List[RawOCRCell]], skip_header_rows: i
     return beacons
 
 
+def clean_cadastral_coord_text(raw: str) -> str:
+    """Normalize OCR output for Kenyan coordinate columns (strip spaces, fix digit lookalikes)."""
+    s = raw.strip().replace(" ", "").replace(",", "")
+    if not s:
+        return ""
+    trans = str.maketrans({
+        "O": "0", "o": "0", "D": "0", "Q": "0",
+        "I": "1", "l": "1",
+        "S": "5", "s": "5",
+        "B": "8",
+    })
+    s = s.translate(trans)
+    s = re.sub(r"[^0-9.\-+]", "", s)
+    sign = "-" if s.startswith("-") else ("+" if s.startswith("+") else "")
+    digits = re.sub(r"[\-+]", "", s)
+    return f"{sign}{digits}" if re.search(r"\d", digits) else ""
+
+
+def clean_cadastral_station_text(raw: str) -> str:
+    """Normalize station IDs (strip punctuation, fix cursive '9' misread as J/q/g/y)."""
+    s = re.sub(r"[^0-9A-Za-z]", "", raw.strip())
+    if re.match(r"^[Jjqgy](\d{2,3}[a-zA-Z]?)$", s):
+        return "9" + s[1:]
+    return s
+
+
+def get_available_ocr_engine() -> Tuple[str, Optional[Callable[[np.ndarray], Tuple[str, float]]]]:
+    """Auto-detect an installed local OCR backend using fast padded single-line recognition."""
+    try:
+        from rapidocr_onnxruntime import RapidOCR  # type: ignore
+
+        engine = RapidOCR()
+
+        def rapid_reader(cell_bgr: np.ndarray) -> Tuple[str, float]:
+            if cell_bgr.size == 0 or cell_bgr.shape[0] < 4 or cell_bgr.shape[1] < 4:
+                return "", 0.0
+            up = cv2.resize(cell_bgr, None, fx=2.0, fy=2.0, interpolation=cv2.INTER_CUBIC)
+            padded = cv2.copyMakeBorder(up, 10, 10, 14, 14, cv2.BORDER_CONSTANT, value=(255, 255, 255))
+            try:
+                res, _ = engine(padded, use_det=False, use_cls=False, use_rec=True)
+            except TypeError:
+                res, _ = engine(padded)
+            if not res:
+                return "", 0.0
+            texts: List[str] = []
+            confs: List[float] = []
+            for item in res:
+                if len(item) >= 3:
+                    texts.append(str(item[1]).strip())
+                    confs.append(float(item[2]))
+                elif len(item) == 2:
+                    texts.append(str(item[0]).strip())
+                    confs.append(float(item[1]))
+            return " ".join(t for t in texts if t), (min(confs) if confs else 0.0)
+
+        return "RapidOCR (Fast Line-Rec)", rapid_reader
+    except Exception:
+        pass
+
+    try:
+        from paddleocr import PaddleOCR  # type: ignore
+
+        engine = PaddleOCR(use_angle_cls=False, lang="en", show_log=False)
+
+        def paddle_reader(cell_bgr: np.ndarray) -> Tuple[str, float]:
+            if cell_bgr.size == 0:
+                return "", 0.0
+            res = engine.ocr(cell_bgr, det=False, cls=False)
+            if not res or not res[0]:
+                return "", 0.0
+            texts = [str(line[0]).strip() for line in res[0]]
+            confs = [float(line[1]) for line in res[0]]
+            return " ".join(texts), (min(confs) if confs else 0.0)
+
+        return "PaddleOCR (Fast Line-Rec)", paddle_reader
+    except Exception:
+        pass
+
+    try:
+        import pytesseract  # type: ignore
+
+        def tess_reader(cell_bgr: np.ndarray) -> Tuple[str, float]:
+            if cell_bgr.size == 0:
+                return "", 0.0
+            gray = cv2.cvtColor(cell_bgr, cv2.COLOR_BGR2GRAY)
+            txt = pytesseract.image_to_string(gray, config="--psm 7").strip()
+            return txt, (0.88 if txt else 0.0)
+
+        return "Tesseract OCR", tess_reader
+    except Exception:
+        return "None (install rapidocr-onnxruntime)", None
+
+
+def extract_block_to_beacons(
+    block: TableBlock,
+    ocr_fn: Callable[[np.ndarray], Tuple[str, float]],
+    pad_x: int = 3,
+    progress_cb: Optional[Callable[[int, int, str], None]] = None,
+) -> Tuple[List[str], List[BeaconRow]]:
+    """Rectify a TableBlock, slice rows with vertical padding, filter header noise,
+    and return (column_labels, list_of_BeaconRows).
+    """
+    rect = rectify_table_block(block.crop_bgr)
+    header_y, col_edges, subcol_pairs = detect_vertical_columns(rect)
+    row_spans = segment_rows_by_ink_projection(rect, header_y, col_edges)
+
+    gray = cv2.cvtColor(rect, cv2.COLOR_BGR2GRAY)
+    h, w = gray.shape
+    _, v_lines = extract_ruling_lines(gray, horiz_div=8, vert_div=8)
+    v_mask = cv2.dilate(v_lines, np.ones((3, 3), np.uint8), iterations=1)
+    clean_bgr = rect.copy()
+    clean_bgr[v_mask > 0] = (255, 255, 255)
+
+    n_cols = len(col_edges) - 1
+    active_cols = min(n_cols, 3) if n_cols == 4 else min(n_cols, 5)
+    headers = [f"COL_{c}" for c in range(active_cols)]
+
+    total_rows = len(row_spans)
+    beacons: List[BeaconRow] = []
+
+    for r_idx, (y1, y2, _) in enumerate(row_spans):
+        ry1 = max(header_y + 1, y1 - 3)
+        ry2 = min(h, y2 + 3)
+        raw_row: List[RawOCRCell] = []
+        for c in range(active_cols):
+            x1 = max(0, col_edges[c] + pad_x)
+            x2 = min(w, col_edges[c + 1] - pad_x)
+            if x2 <= x1 + 2 or ry2 <= ry1 + 2:
+                raw_row.append(RawOCRCell(r_idx, headers[c], "", 0.0, [x1, ry1, x2, ry2], False))
+                continue
+            txt, conf = ocr_fn(clean_bgr[ry1:ry2, x1:x2])
+            strike = detect_strikethrough(gray[ry1:ry2, x1:x2])
+            raw_row.append(RawOCRCell(r_idx, headers[c], txt.strip(), float(conf), [x1, ry1, x2, ry2], strike))
+
+        merged = merge_metric_subcolumns(raw_row, subcol_pairs)
+        if len(merged) >= 3:
+            joined_lower = " ".join(m.raw_text.lower() for m in merged[:3])
+            if any(word in joined_lower for word in HEADER_NOISE_WORDS):
+                continue
+
+            stn_txt = clean_cadastral_station_text(merged[0].raw_text)
+            c1_txt = clean_cadastral_coord_text(merged[1].raw_text)
+            c2_txt = clean_cadastral_coord_text(merged[2].raw_text)
+            if stn_txt or c1_txt or c2_txt:
+                brg_txt = merged[3].raw_text.strip() if len(merged) >= 5 and merged[3].raw_text.strip() else None
+                dst_txt = merged[4].raw_text.strip() if len(merged) >= 5 and merged[4].raw_text.strip() else None
+                beacons.append(
+                    BeaconRow(
+                        row_idx=len(beacons),
+                        station_id=stn_txt or f"STN_{len(beacons) + 1}",
+                        raw_col_1=c1_txt,
+                        raw_col_2=c2_txt,
+                        raw_bearing_to_next=brg_txt,
+                        raw_dist_to_next=dst_txt,
+                        ocr_confidence=min(cell.confidence for cell in merged[:3]),
+                        has_strikethrough=any(cell.has_strikethrough for cell in merged[:3]),
+                    )
+                )
+
+        if progress_cb is not None:
+            preview = f"{beacons[-1].station_id}: {beacons[-1].raw_col_1} | {beacons[-1].raw_col_2}" if beacons else "scanning..."
+            progress_cb(r_idx + 1, total_rows, preview)
+
+    return headers, beacons
+
+
 def run_layout_diagnostic(image_path: str) -> None:
     """Detect all table blocks on a full F/R scan, rectify each, and save overlay images."""
     sheet = cv2.imread(image_path)
@@ -429,139 +603,6 @@ def run_layout_diagnostic(image_path: str) -> None:
     print("Saved 'debug_sheet_blocks.png' and 'debug_block_*_segmented.png'.")
 
 
-
-def get_available_ocr_engine() -> Tuple[str, Optional[Callable[[np.ndarray], Tuple[str, float]]]]:
-    """Auto-detect an installed local OCR backend (RapidOCR, PaddleOCR, or Tesseract)."""
-    try:
-        from rapidocr_onnxruntime import RapidOCR  # type: ignore
-
-        engine = RapidOCR()
-
-        def rapid_reader(cell_bgr: np.ndarray) -> Tuple[str, float]:
-            if cell_bgr.size == 0:
-                return "", 0.0
-            res, _ = engine(cell_bgr)
-            if not res:
-                return "", 0.0
-            texts = [str(item[1]).strip() for item in res if item[1]]
-            confs = [float(item[2]) for item in res]
-            return " ".join(texts), (min(confs) if confs else 0.0)
-
-        return "RapidOCR (ONNX)", rapid_reader
-    except Exception:
-        pass
-
-    try:
-        from paddleocr import PaddleOCR  # type: ignore
-
-        engine = PaddleOCR(use_angle_cls=True, lang="en", show_log=False)
-
-        def paddle_reader(cell_bgr: np.ndarray) -> Tuple[str, float]:
-            if cell_bgr.size == 0:
-                return "", 0.0
-            res = engine.ocr(cell_bgr, cls=True)
-            if not res or not res[0]:
-                return "", 0.0
-            texts = [str(line[1][0]).strip() for line in res[0]]
-            confs = [float(line[1][1]) for line in res[0]]
-            return " ".join(texts), (min(confs) if confs else 0.0)
-
-        return "PaddleOCR", paddle_reader
-    except Exception:
-        pass
-
-    try:
-        import pytesseract  # type: ignore
-
-        def tess_reader(cell_bgr: np.ndarray) -> Tuple[str, float]:
-            if cell_bgr.size == 0:
-                return "", 0.0
-            gray = cv2.cvtColor(cell_bgr, cv2.COLOR_BGR2GRAY)
-            txt = pytesseract.image_to_string(gray, config="--psm 7").strip()
-            return txt, (0.88 if txt else 0.0)
-
-        return "Tesseract OCR", tess_reader
-    except Exception:
-        return "None (install rapidocr-onnxruntime)", None
-
-
-def extract_block_to_beacons(
-    block: TableBlock,
-    ocr_fn: Callable[[np.ndarray], Tuple[str, float]],
-    pad_x: int = 3,
-) -> Tuple[List[str], List[BeaconRow]]:
-    """Rectify a detected TableBlock, split vertical columns, slice rows via horizontal
-    ink projection, read each cell via `ocr_fn`, merge metre|cm sub-columns, and
-    return (detected_headers, list_of_BeaconRows).
-    """
-    rect = rectify_table_block(block.crop_bgr)
-    header_y, col_edges, subcol_pairs = detect_vertical_columns(rect)
-    row_spans = segment_rows_by_ink_projection(rect, header_y, col_edges)
-
-    gray = cv2.cvtColor(rect, cv2.COLOR_BGR2GRAY)
-    h, w = gray.shape
-    _, v_lines = extract_ruling_lines(gray, horiz_div=8, vert_div=8)
-    v_mask = cv2.dilate(v_lines, np.ones((3, 3), np.uint8), iterations=1)
-    clean_bgr = rect.copy()
-    clean_bgr[v_mask > 0] = (255, 255, 255)
-
-    n_cols = len(col_edges) - 1
-    headers: List[str] = []
-    if header_y > 10:
-        for c in range(n_cols):
-            x1 = max(0, col_edges[c] + pad_x)
-            x2 = min(w, col_edges[c + 1] - pad_x)
-            if x2 <= x1 + 2:
-                headers.append(f"COL_{c}")
-                continue
-            txt, _ = ocr_fn(clean_bgr[2 : header_y - 2, x1:x2])
-            headers.append(txt.strip() or f"COL_{c}")
-    else:
-        headers = [f"COL_{c}" for c in range(n_cols)]
-
-    beacons: List[BeaconRow] = []
-    for r_idx, (y1, y2, _) in enumerate(row_spans):
-        raw_row: List[RawOCRCell] = []
-        for c in range(n_cols):
-            x1 = max(0, col_edges[c] + pad_x)
-            x2 = min(w, col_edges[c + 1] - pad_x)
-            if x2 <= x1 + 2 or y2 <= y1 + 2:
-                raw_row.append(RawOCRCell(r_idx, headers[c], "", 0.0, [x1, y1, x2, y2], False))
-                continue
-            txt, conf = ocr_fn(clean_bgr[y1:y2, x1:x2])
-            strike = detect_strikethrough(gray[y1:y2, x1:x2])
-            raw_row.append(RawOCRCell(r_idx, headers[c], txt.strip(), float(conf), [x1, y1, x2, y2], strike))
-
-        merged = merge_metric_subcolumns(raw_row, subcol_pairs)
-        if len(merged) < 3:
-            continue
-
-        stn_txt = merged[0].raw_text.strip()
-        c1_txt = merged[1].raw_text.strip()
-        c2_txt = merged[2].raw_text.strip()
-        if not (stn_txt or c1_txt or c2_txt):
-            continue
-
-        # Support 5-column [Station, Col1, Col2, Bearing, Distance] tables if present
-        brg_txt = merged[3].raw_text.strip() if len(merged) >= 5 and merged[3].raw_text.strip() else None
-        dst_txt = merged[4].raw_text.strip() if len(merged) >= 5 and merged[4].raw_text.strip() else None
-
-        beacons.append(
-            BeaconRow(
-                row_idx=len(beacons),
-                station_id=stn_txt or f"STN_{len(beacons)+1}",
-                raw_col_1=c1_txt,
-                raw_col_2=c2_txt,
-                raw_bearing_to_next=brg_txt,
-                raw_dist_to_next=dst_txt,
-                ocr_confidence=min(cell.confidence for cell in merged[:3]),
-                has_strikethrough=any(cell.has_strikethrough for cell in merged[:3]),
-            )
-        )
-
-    skip_cols = {cm for _, cm in subcol_pairs}
-    merged_headers = [h_name for idx, h_name in enumerate(headers) if idx not in skip_cols]
-    return merged_headers, beacons
 if __name__ == "__main__":
     target = sys.argv[1] if len(sys.argv) > 1 else "189_81.jpg.jpeg"
     run_layout_diagnostic(target)
