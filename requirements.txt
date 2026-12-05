@@ -1,0 +1,12 @@
+# Core workbench and image-processing dependencies
+streamlit>=1.32
+numpy>=1.24
+pandas>=2.0
+opencv-python-headless>=4.8
+matplotlib>=3.7
+
+# Local OCR backend (optional alternatives are documented in README.md)
+rapidocr-onnxruntime>=1.3
+
+# Tests
+pytest>=7.4
