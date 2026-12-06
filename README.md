@@ -51,8 +51,11 @@ RapidOCR is installed by the default requirements. If desired, install `paddleoc
 ## Tests
 
 ```bash
+python -m pip install -r requirements-dev.txt
 python -m pytest -q
 ```
+
+The Arc 1960 UTM tests compare the four Kenyan zones with PROJ using EPSG operation 1284. Cassini verification is skipped until surveyed control points and an acceptance tolerance are available.
 
 The included benchmark and tests do not establish production accuracy across all plan eras, scan qualities, or survey types. Add representative, held-out, human-verified plans before using results operationally.
 
