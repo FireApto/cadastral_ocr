@@ -16,6 +16,7 @@ from exporters import export_all_bundle, local_to_wgs84
 from geocore import build_parcel_ring, reconstruct_and_validate
 from models import BeaconRow, GeodeticConfig, SurveyPlanDocument
 from qc_gatekeeper import evaluate_export_gate
+from template_registry import get_template
 from vision_pipeline import (
     clean_cadastral_coord_text as clean_coord_token,
     clean_cadastral_station_text as clean_station_token,
@@ -55,6 +56,7 @@ def main() -> None:
     parser.add_argument("--plan-id", default="FR_189_81", help="F/R Plan identifier")
     parser.add_argument("--parcel-id", default="Parcel_765", help="Target parcel identifier")
     parser.add_argument("--block", default="0", help="Block index (e.g. '0') or 'all' to pool coordinate blocks")
+    parser.add_argument("--template", help="Named CRS template (sets CRS, zone, axis and unit)")
     parser.add_argument("--crs", choices=["CASSINI", "UTM_ARC1960"], default="CASSINI")
     parser.add_argument("--zone", default="37E", help="Cassini belt (e.g. 37E) or UTM zone (e.g. 37S)")
     parser.add_argument("--axis", choices=["Y_THEN_X", "X_THEN_Y", "E_THEN_N", "N_THEN_E"], default="N_THEN_E")
@@ -68,6 +70,10 @@ def main() -> None:
     parser.add_argument("--area-unit", choices=["ha", "acres", "m2"], default="ha")
     parser.add_argument("--out-dir", default="exports")
     args = parser.parse_args()
+    try:
+        template = get_template(args.template) if args.template is not None else None
+    except ValueError as exc:
+        parser.error(str(exc))
 
     if not os.path.exists(args.image):
         raise FileNotFoundError(f"Scan image not found: {args.image}")
@@ -136,6 +142,9 @@ def main() -> None:
         stated_area=args.stated_area,
         stated_area_unit=args.area_unit,
     )
+    if template is not None:
+        cfg = template.configure(cfg)
+        cfg.dist_unit = template.units
 
     doc = SurveyPlanDocument(
         plan_id=args.plan_id,
@@ -156,7 +165,10 @@ def main() -> None:
     print(f"  Overall Audit Verdict  : {doc.audit.overall_status}")
 
     if doc.beacons and doc.beacons[0].easting_m is not None and doc.beacons[0].northing_m is not None:
-        lon0, lat0 = local_to_wgs84(doc.beacons[0].easting_m, doc.beacons[0].northing_m, args.crs, args.zone)
+        lon0, lat0 = local_to_wgs84(
+            doc.beacons[0].easting_m, doc.beacons[0].northing_m, cfg.crs_type, cfg.zone_or_belt,
+            template=template,
+        )
         print(f"  First Beacon WGS 84    : {lat0:.6f}°, {lon0:.6f}° (Station {doc.beacons[0].station_id})")
 
     gate = evaluate_export_gate(doc)

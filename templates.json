@@ -1,0 +1,31 @@
+{
+  "ellipsoids": {
+    "CLARKE_1858": {"semi_major_axis_m": 6378293.645, "inverse_flattening": 294.260676369},
+    "CLARKE_1880_MOD": {"semi_major_axis_m": 6378249.145, "inverse_flattening": 293.465},
+    "WGS84": {"semi_major_axis_m": 6378137.0, "inverse_flattening": 298.257223563}
+  },
+  "datum_shift_xyz_m": [-157.0, -2.0, -299.0],
+  "projection_defaults": {
+    "CASSINI": {
+      "ellipsoid": "CLARKE_1858",
+      "origin_offsets_m": [0.0, 0.0],
+      "scale_factor": 1.0
+    },
+    "UTM_ARC1960": {
+      "ellipsoid": "CLARKE_1880_MOD",
+      "origin_offsets_m": {"N": [500000.0, 0.0], "S": [500000.0, 10000000.0]},
+      "scale_factor": 0.9996
+    }
+  },
+  "templates": [
+    {"name": "cassini-33e", "crs_type": "CASSINI", "zone_or_belt": "33E", "units": "m", "axis_convention": "Y_THEN_X"},
+    {"name": "cassini-35e", "crs_type": "CASSINI", "zone_or_belt": "35E", "units": "m", "axis_convention": "Y_THEN_X"},
+    {"name": "cassini-37e", "crs_type": "CASSINI", "zone_or_belt": "37E", "units": "m", "axis_convention": "Y_THEN_X"},
+    {"name": "cassini-39e", "crs_type": "CASSINI", "zone_or_belt": "39E", "units": "m", "axis_convention": "Y_THEN_X"},
+    {"name": "cassini-41e", "crs_type": "CASSINI", "zone_or_belt": "41E", "units": "m", "axis_convention": "Y_THEN_X"},
+    {"name": "utm-arc1960-36n", "crs_type": "UTM_ARC1960", "zone_or_belt": "36N", "units": "m", "axis_convention": "E_THEN_N"},
+    {"name": "utm-arc1960-37n", "crs_type": "UTM_ARC1960", "zone_or_belt": "37N", "units": "m", "axis_convention": "E_THEN_N"},
+    {"name": "utm-arc1960-36s", "crs_type": "UTM_ARC1960", "zone_or_belt": "36S", "units": "m", "axis_convention": "E_THEN_N"},
+    {"name": "utm-arc1960-37s", "crs_type": "UTM_ARC1960", "zone_or_belt": "37S", "units": "m", "axis_convention": "E_THEN_N"}
+  ]
+}

@@ -35,6 +35,15 @@ python run_pipeline.py --image path/to/scan.jpg --list-stations
 
 Use `python run_pipeline.py --help` for options. The CLI blocks exports that require human review; use the Streamlit workbench to inspect flags and record sign-off.
 
+Named coordinate templates are defined in `templates.json`. Select one in the workbench sidebar or pass its name at startup.
+
+```bash
+streamlit run app.py -- --template cassini-37e
+python run_pipeline.py --image path/to/scan.jpg --template utm-arc1960-37s
+```
+
+In the CLI, `--template` supplies the CRS, zone or belt, axis order, and units in place of `--crs`, `--zone`, `--axis`, and `--unit`. Sheet-specific signs and de-truncation settings still require operator input. Cassini templates retain the existing projection parameters pending verification against surveyed control points.
+
 ## Optional OCR/export dependencies
 
 RapidOCR is installed by the default requirements. If desired, install `paddleocr` or `pytesseract` as an alternate OCR backend; Tesseract also requires its system executable. `ezdxf` can be installed to use the ezdxf DXF writer; a basic ASCII DXF fallback is present.

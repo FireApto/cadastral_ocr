@@ -17,19 +17,17 @@ from typing import Dict, List, Tuple
 
 from models import SurveyPlanDocument
 from qc_gatekeeper import evaluate_export_gate
+from template_registry import (
+    DEFAULT_DATUM_SHIFT as KENYA_TO_WGS84_SHIFT,
+    ELLIPSOIDS,
+    CoordinateTemplate,
+    ProjectionParameters,
+    projection_parameters,
+    template_for_config,
+)
 
 
 # ---------- Kenyan Ellipsoids & Datum Transformation (Local -> WGS 84) ----------
-
-ELLIPSOIDS = {
-    "CLARKE_1858": (6378293.645, 1.0 / 294.260676369),       # Cassini-Soldner Kenya
-    "CLARKE_1880_MOD": (6378249.145, 1.0 / 293.465),         # Arc 1960 UTM
-    "WGS84": (6378137.0, 1.0 / 298.257223563),
-}
-
-# Standard NGA/EPSG 3-parameter geocentric shift (Arc 1960 / Cassini Kenya -> WGS 84)
-KENYA_TO_WGS84_SHIFT = (-157.0, -2.0, -299.0)
-
 
 def _meridian_arc(phi_rad: float, a: float, e2: float) -> float:
     e4 = e2 * e2
@@ -59,7 +57,9 @@ def _footpoint_latitude(m_arc: float, a: float, e2: float) -> float:
     )
 
 
-def cassini_to_geodetic(easting_m: float, northing_m: float, belt_str: str) -> Tuple[float, float]:
+def cassini_to_geodetic(
+    easting_m: float, northing_m: float, belt_str: str, *, projection: ProjectionParameters | None = None,
+) -> Tuple[float, float]:
     """Inverse Cassini-Soldner (Clarke 1858) -> (lat_deg, lon_deg)."""
     m = re.match(r"^(\d{2})", belt_str.strip())
     if not m:
@@ -67,10 +67,12 @@ def cassini_to_geodetic(easting_m: float, northing_m: float, belt_str: str) -> T
     lon0_deg = float(m.group(1))
     lon0 = math.radians(lon0_deg)
 
-    a, f = ELLIPSOIDS["CLARKE_1858"]
+    projection = projection or projection_parameters("CASSINI", belt_str)
+    a, f = ELLIPSOIDS[projection.ellipsoid]
     e2 = 2.0 * f - f * f
 
-    phi1 = _footpoint_latitude(northing_m, a, e2)
+    false_easting, false_northing = projection.origin_offsets_m
+    phi1 = _footpoint_latitude((northing_m - false_northing) / projection.scale_factor, a, e2)
     sin_p1 = math.sin(phi1)
     cos_p1 = math.cos(phi1)
     tan_p1 = math.tan(phi1)
@@ -78,7 +80,7 @@ def cassini_to_geodetic(easting_m: float, northing_m: float, belt_str: str) -> T
     n1 = a / math.sqrt(1.0 - e2 * sin_p1 * sin_p1)
     t1 = tan_p1 * tan_p1
     r1 = a * (1.0 - e2) / ((1.0 - e2 * sin_p1 * sin_p1) ** 1.5)
-    d = easting_m / n1
+    d = (easting_m - false_easting) / (n1 * projection.scale_factor)
     d2 = d * d
 
     lat = phi1 - (n1 * tan_p1 / r1) * (d2 / 2.0 - (1.0 + 3.0 * t1) * (d2 * d2) / 24.0)
@@ -86,21 +88,23 @@ def cassini_to_geodetic(easting_m: float, northing_m: float, belt_str: str) -> T
     return math.degrees(lat), math.degrees(lon)
 
 
-def utm_arc1960_to_geodetic(easting_m: float, northing_m: float, zone_str: str) -> Tuple[float, float]:
+def utm_arc1960_to_geodetic(
+    easting_m: float, northing_m: float, zone_str: str, *, projection: ProjectionParameters | None = None,
+) -> Tuple[float, float]:
     """Inverse UTM Arc 1960 (Clarke 1880 Modified) -> (lat_deg, lon_deg)."""
     m = re.match(r"^(\d{2})([NSns])$", zone_str.strip())
     if not m:
         raise ValueError(f"Invalid UTM zone (expected e.g. '37S' or '36N'): {zone_str}")
     zone_num = int(m.group(1))
-    hemi = m.group(2).upper()
-
-    a, f = ELLIPSOIDS["CLARKE_1880_MOD"]
+    projection = projection or projection_parameters("UTM_ARC1960", zone_str)
+    a, f = ELLIPSOIDS[projection.ellipsoid]
     e2 = 2.0 * f - f * f
     ep2 = e2 / (1.0 - e2)
-    k0 = 0.9996
+    k0 = projection.scale_factor
 
-    x = easting_m - 500000.0
-    y = northing_m - (10000000.0 if hemi == "S" else 0.0)
+    false_easting, false_northing = projection.origin_offsets_m
+    x = easting_m - false_easting
+    y = northing_m - false_northing
     lon0 = math.radians(6.0 * zone_num - 183.0)
 
     phi1 = _footpoint_latitude(y / k0, a, e2)
@@ -159,18 +163,27 @@ def local_to_wgs84(
     northing_m: float,
     crs_type: str,
     zone_or_belt: str,
-    shift_xyz: Tuple[float, float, float] = KENYA_TO_WGS84_SHIFT,
+    shift_xyz: Tuple[float, float, float] | None = None,
+    *,
+    template: CoordinateTemplate | None = None,
 ) -> Tuple[float, float]:
     """Project local Kenyan coordinates (Cassini or UTM Arc 1960) to WGS 84 (lon, lat)."""
+    projection = None
+    if template is not None:
+        if (crs_type, zone_or_belt) != (template.crs_type, template.zone_or_belt):
+            raise ValueError(f"Coordinate template {template.name!r} does not match the requested CRS")
+        projection = template.projection
     if crs_type == "CASSINI":
-        lat_loc, lon_loc = cassini_to_geodetic(easting_m, northing_m, zone_or_belt)
-        a_loc, f_loc = ELLIPSOIDS["CLARKE_1858"]
+        lat_loc, lon_loc = cassini_to_geodetic(easting_m, northing_m, zone_or_belt, projection=projection)
     elif crs_type == "UTM_ARC1960":
-        lat_loc, lon_loc = utm_arc1960_to_geodetic(easting_m, northing_m, zone_or_belt)
-        a_loc, f_loc = ELLIPSOIDS["CLARKE_1880_MOD"]
+        lat_loc, lon_loc = utm_arc1960_to_geodetic(easting_m, northing_m, zone_or_belt, projection=projection)
     else:
         raise ValueError(f"Unsupported CRS type: {crs_type}")
 
+    projection = projection or projection_parameters(crs_type, zone_or_belt)
+    a_loc, f_loc = ELLIPSOIDS[projection.ellipsoid]
+    if shift_xyz is None:
+        shift_xyz = projection.datum_shift_xyz_m
     x, y, z = _geodetic_to_ecef(lat_loc, lon_loc, a_loc, f_loc)
     a_wgs, f_wgs = ELLIPSOIDS["WGS84"]
     lat_wgs, lon_wgs = _ecef_to_geodetic(x + shift_xyz[0], y + shift_xyz[1], z + shift_xyz[2], a_wgs, f_wgs)
@@ -286,9 +299,12 @@ def export_dxf(doc: SurveyPlanDocument, out_path: str) -> str:
 def export_geojson(
     doc: SurveyPlanDocument,
     out_path: str,
-    shift_xyz: Tuple[float, float, float] = KENYA_TO_WGS84_SHIFT,
+    shift_xyz: Tuple[float, float, float] | None = None,
 ) -> str:
     """Export WGS 84 (EPSG:4326) GeoJSON FeatureCollection with Polygon + Beacon Points."""
+    template = template_for_config(doc.config)
+    if shift_xyz is None:
+        shift_xyz = template.projection.datum_shift_xyz_m if template else KENYA_TO_WGS84_SHIFT
     ring_wgs84: List[List[float]] = []
     point_features: List[Dict[str, object]] = []
 
@@ -299,6 +315,7 @@ def export_geojson(
             doc.config.crs_type,
             doc.config.zone_or_belt,
             shift_xyz=shift_xyz,
+            template=template,
         )
         ring_wgs84.append([lon, lat])
         point_features.append({
@@ -348,6 +365,7 @@ def export_all_bundle(doc: SurveyPlanDocument, out_dir: str = "exports") -> Dict
     if not gate.can_export:
         details = "; ".join(f"{issue.code}: {issue.message}" for issue in gate.issues)
         raise ValueError(f"Export blocked by QC gate. {details}")
+    template_for_config(doc.config)
     os.makedirs(out_dir, exist_ok=True)
     stem = re.sub(r"[^A-Za-z0-9_\-]+", "_", f"{doc.plan_id}_{doc.config.parcel_id or 'parcel'}").strip("_")
     return {

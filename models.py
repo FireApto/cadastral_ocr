@@ -32,6 +32,14 @@ class GeodeticConfig:
     stated_area_unit: AreaUnit = "ha"
 
 
+@dataclass(kw_only=True)
+class TemplateGeodeticConfig(GeodeticConfig):
+    """Template identity included in the audit JSON and QC fingerprint."""
+
+    template_name: str
+    template_signature: str
+
+
 @dataclass
 class RawOCRCell:
     """Raw cell extraction from Stage 2 before geodetic reconstruction."""
@@ -127,7 +135,9 @@ class SurveyPlanDocument:
 
     @classmethod
     def from_dict(cls, data: Dict[str, Any]) -> "SurveyPlanDocument":
-        cfg = GeodeticConfig(**data["config"])
+        config_data = data["config"]
+        config_type = TemplateGeodeticConfig if "template_name" in config_data else GeodeticConfig
+        cfg = config_type(**config_data)
         beacons = [BeaconRow(**b) for b in data["beacons"]]
         audit_data = data.get("audit")
         audit = None

@@ -1,6 +1,7 @@
 """app.py - Stage 5 Human-in-the-Loop Cadastral Verification Workbench (Streamlit)."""
 from __future__ import annotations
 
+import argparse
 import json
 import os
 import tempfile
@@ -17,6 +18,7 @@ from exporters import export_all_bundle
 from geocore import build_parcel_ring, reconstruct_and_validate
 from models import BeaconRow, GeodeticConfig, SurveyPlanDocument
 from qc_gatekeeper import evaluate_export_gate, review_fingerprint
+from template_registry import get_template, template_names
 from vision_pipeline import (
     compute_sha256,
     detect_table_blocks,
@@ -28,6 +30,15 @@ from vision_pipeline import (
 )
 
 st.set_page_config(page_title="Kenya Cadastral F/R Digitizer", layout="wide")
+
+parser = argparse.ArgumentParser(description="Kenyan cadastral verification workbench")
+parser.add_argument("--template", help="Initial coordinate template")
+args = parser.parse_args()
+try:
+    initial_template = get_template(args.template).name if args.template is not None else None
+except ValueError as exc:
+    st.error(str(exc))
+    st.stop()
 
 
 def load_default_document() -> SurveyPlanDocument:
@@ -81,6 +92,9 @@ with st.sidebar:
 
     if uploaded_json is not None:
         loaded = SurveyPlanDocument.from_dict(json.load(uploaded_json))
+        if st.session_state.get("template_upload_id") != uploaded_json.file_id:
+            st.session_state.coordinate_template = getattr(loaded.config, "template_name", None)
+            st.session_state.template_upload_id = uploaded_json.file_id
         st.session_state.doc = reconstruct_and_validate(loaded)
         st.session_state.sheet_pool = []
         doc = st.session_state.doc
@@ -88,6 +102,7 @@ with st.sidebar:
     if st.button("Reset to Demo Plan (FR_SYNTH_37E_001)"):
         st.session_state.doc = load_default_document()
         st.session_state.sheet_pool = []
+        st.session_state.pop("coordinate_template", None)
         st.rerun()
 
     st.divider()
@@ -95,16 +110,33 @@ with st.sidebar:
     plan_id = st.text_input("F/R Plan Number", value=doc.plan_id)
     parcel_id = st.text_input("Target Parcel ID", value=doc.config.parcel_id or "")
 
-    crs_type = st.selectbox("CRS Projection", ["CASSINI", "UTM_ARC1960"], index=0 if doc.config.crs_type == "CASSINI" else 1)
-    zone_opts = ["33E", "35E", "37E", "39E", "41E"] if crs_type == "CASSINI" else ["36S", "37S", "36N", "37N"]
-    default_z = zone_opts.index(doc.config.zone_or_belt) if doc.config.zone_or_belt in zone_opts else 0
-    zone_or_belt = st.selectbox("Belt / UTM Zone", zone_opts, index=default_z)
-
-    axis_opts = ["Y_THEN_X", "X_THEN_Y", "E_THEN_N", "N_THEN_E"]
-    axis_conv = st.selectbox("Column Axis Order", axis_opts, index=axis_opts.index(doc.config.axis_convention))
-
     unit_opts = ["m", "imperial_ft", "clarke_ft"]
-    coord_unit = st.selectbox("Coordinate Unit", unit_opts, index=unit_opts.index(doc.config.coord_unit))
+    if "coordinate_template" not in st.session_state:
+        st.session_state.coordinate_template = initial_template or getattr(doc.config, "template_name", None)
+    try:
+        saved_name = st.session_state.coordinate_template
+        if saved_name is not None:
+            get_template(saved_name)
+    except ValueError as exc:
+        st.error(str(exc))
+        st.stop()
+    selected_name = st.selectbox(
+        "Coordinate Template", (None, *template_names()), key="coordinate_template",
+        format_func=lambda name: name if name is not None else "Manual settings",
+    )
+    template = get_template(selected_name) if selected_name is not None else None
+    if template is None:
+        crs_type = st.selectbox("CRS Projection", ["CASSINI", "UTM_ARC1960"], index=0 if doc.config.crs_type == "CASSINI" else 1)
+        zone_opts = ["33E", "35E", "37E", "39E", "41E"] if crs_type == "CASSINI" else ["36S", "37S", "36N", "37N"]
+        default_z = zone_opts.index(doc.config.zone_or_belt) if doc.config.zone_or_belt in zone_opts else 0
+        zone_or_belt = st.selectbox("Belt / UTM Zone", zone_opts, index=default_z)
+        axis_opts = ["Y_THEN_X", "X_THEN_Y", "E_THEN_N", "N_THEN_E"]
+        axis_conv = st.selectbox("Column Axis Order", axis_opts, index=axis_opts.index(doc.config.axis_convention))
+        coord_unit = st.selectbox("Coordinate Unit", unit_opts, index=unit_opts.index(doc.config.coord_unit))
+    else:
+        crs_type, zone_or_belt = template.crs_type, template.zone_or_belt
+        axis_conv, coord_unit = template.axis_convention, template.units
+        st.caption(f"{crs_type} {zone_or_belt} · {axis_conv} · {coord_unit}")
     dist_unit = st.selectbox("Distance Unit", unit_opts, index=unit_opts.index(doc.config.dist_unit))
 
     col_s1, col_s2 = st.columns(2)
@@ -273,6 +305,8 @@ updated_cfg = GeodeticConfig(
     stated_area=float(stated_area) if stated_area > 0 else None,
     stated_area_unit=stated_area_unit,
 )
+if template is not None:
+    updated_cfg = template.configure(updated_cfg)
 
 try:
     updated_doc = SurveyPlanDocument(
